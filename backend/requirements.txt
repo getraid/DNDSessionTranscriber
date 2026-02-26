@@ -1,0 +1,18 @@
+# Core
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+python-multipart>=0.0.6
+pydantic>=2.5.0
+websockets>=12.0
+
+# ML / Transcription
+# NOTE: Install PyTorch FIRST with CUDA 12.8 for RTX 5080 (Blackwell):
+#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+# Then install the rest of this file.
+whisperx @ git+https://github.com/m-bain/whisperX.git
+
+# Audio separation (optional)
+demucs>=4.0.0
+
+# Utilities
+aiofiles>=23.0
