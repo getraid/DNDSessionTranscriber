@@ -37,7 +37,7 @@ export default function App() {
   // Upload form state
   const [localFiles, setLocalFiles] = useState([]);
   const [selectedFile, setSelectedFile] = useState(null);
-  const [videosDir, setVideosDir] = useState('');
+  const [inputDir, setInputDir] = useState('');
   const [language, setLanguage] = useState('de');
   const [diarization, setDiarization] = useState(true);
   const [expectedSpeakers, setExpectedSpeakers] = useState(6);
@@ -216,12 +216,12 @@ export default function App() {
   };
 
   // ─── Upload handler ─────────────────────────────────────────
-  const fetchVideos = async () => {
-    const res = await fetch(`${API_BASE}/videos`);
+  const fetchFiles = async () => {
+    const res = await fetch(`${API_BASE}/files`);
     if (res.ok) {
       const data = await res.json();
       setLocalFiles(data.files || []);
-      setVideosDir(data.videos_dir || '');
+      setInputDir(data.input_dir || '');
     }
   };
 
@@ -321,10 +321,10 @@ export default function App() {
     }
   }, [logs]);
 
-  // Load jobs and videos on mount
+  // Load jobs and files on mount
   useEffect(() => {
     fetchJobs();
-    fetchVideos();
+    fetchFiles();
   }, []);
 
   // ─── Helper: unique speakers ───────────────────────────────
@@ -413,12 +413,12 @@ export default function App() {
           <div className="bg-gray-900 rounded-lg p-4">
             <div className="flex items-center justify-between mb-3">
               <h3 className="font-semibold text-gray-300 text-sm uppercase tracking-wide">
-                Local Videos
+                Local Files
               </h3>
               <div className="flex items-center gap-2">
-                <span className="text-xs text-gray-600 font-mono">{videosDir}</span>
+                <span className="text-xs text-gray-600 font-mono">{inputDir}</span>
                 <button
-                  onClick={fetchVideos}
+                  onClick={fetchFiles}
                   className="text-xs px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-gray-400 transition"
                 >
                   ↻ Refresh
@@ -429,7 +429,7 @@ export default function App() {
               <div className="text-center py-8 text-gray-500">
                 <p>No video/audio files found.</p>
                 <p className="text-xs mt-1">
-                  Place files in: <span className="font-mono text-gray-400">{videosDir}</span>
+                  Place files in: <span className="font-mono text-gray-400">{inputDir}</span>
                 </p>
               </div>
             ) : (

@@ -46,8 +46,8 @@ def _get_hf_token() -> str | None:
 # ──────────────────────────────────────────────────────────────
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
-VIDEOS_DIR = Path(os.environ.get("VIDEOS_DIR", str(Path(__file__).parent.parent / "videos")))
-VIDEO_EXTENSIONS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".flv", ".wav", ".mp3", ".flac", ".ogg", ".m4a"}
+INPUT_DIR = Path(os.environ.get("INPUT_DIR", str(Path(__file__).parent.parent / "input")))
+MEDIA_EXTENSIONS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".flv", ".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
@@ -66,8 +66,8 @@ ws_connections: Dict[str, list[WebSocket]] = {}
 async def lifespan(app: FastAPI):
     # ── Startup ──
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
-    VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-    logger.info("Videos folder: %s", VIDEOS_DIR.resolve())
+    INPUT_DIR.mkdir(parents=True, exist_ok=True)
+    logger.info("Input folder: %s", INPUT_DIR.resolve())
     if not check_ffmpeg():
         logger.error("ffmpeg not found on PATH! Audio extraction will fail.")
     else:
@@ -134,24 +134,24 @@ async def health():
         "status": "ok",
         "ffmpeg": check_ffmpeg(),
         "hf_token": bool(_get_hf_token()),
-        "videos_dir": str(VIDEOS_DIR.resolve()),
+        "input_dir": str(INPUT_DIR.resolve()),
     }
 
 
-@app.get("/api/videos")
-async def list_videos():
-    """List video/audio files in the local videos folder."""
+@app.get("/api/files")
+async def list_files():
+    """List video/audio files in the local input folder."""
     files = []
-    if VIDEOS_DIR.exists():
-        for f in sorted(VIDEOS_DIR.iterdir()):
-            if f.is_file() and f.suffix.lower() in VIDEO_EXTENSIONS:
+    if INPUT_DIR.exists():
+        for f in sorted(INPUT_DIR.iterdir()):
+            if f.is_file() and f.suffix.lower() in MEDIA_EXTENSIONS:
                 stat = f.stat()
                 files.append({
                     "name": f.name,
                     "size_mb": round(stat.st_size / 1024 / 1024, 1),
                     "modified": stat.st_mtime,
                 })
-    return {"videos_dir": str(VIDEOS_DIR.resolve()), "files": files}
+    return {"input_dir": str(INPUT_DIR.resolve()), "files": files}
 
 
 from pydantic import BaseModel as _BaseModel
@@ -172,10 +172,10 @@ class _JobStartRequest(_BaseModel):
 @app.post("/api/jobs")
 async def create_job(req: _JobStartRequest):
     """Start a transcription job from a local video file."""
-    input_path = VIDEOS_DIR / req.filename
+    input_path = INPUT_DIR / req.filename
     if not input_path.exists() or not input_path.is_file():
         raise HTTPException(404, f"File not found: {req.filename}")
-    if input_path.suffix.lower() not in VIDEO_EXTENSIONS:
+    if input_path.suffix.lower() not in MEDIA_EXTENSIONS:
         raise HTTPException(400, f"Unsupported file type: {input_path.suffix}")
 
     job_id = uuid.uuid4().hex[:12]
