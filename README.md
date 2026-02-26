@@ -1,5 +1,9 @@
 # D&D Session Transcriber
 
+![screenshot](docs/screenshot.png)
+![screenshot](docs/screenshot2.png)
+![screenshot](docs/screenshot3.png)
+
 Local video/audio transcription app with speaker diarization, optimized for recordings of your tabletop RPG sessions.  
 Uses **WhisperX** on NVIDIA GPU for fast, accurate German transcription with speaker labels.
 
