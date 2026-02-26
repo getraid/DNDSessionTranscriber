@@ -45,6 +45,7 @@ class JobCreateRequest(BaseModel):
     language: str = "de"
     diarization: bool = True
     expected_speakers: int = 6
+    dynamic_speakers: bool = False
     preprocessing: PreprocessingOptions = Field(default_factory=PreprocessingOptions)
 
 
@@ -64,6 +65,7 @@ class JobState(BaseModel):
     language: str = "de"
     diarization: bool = True
     expected_speakers: int = 6
+    dynamic_speakers: bool = False
     preprocessing: PreprocessingOptions = Field(default_factory=PreprocessingOptions)
     segments: list[Segment] = Field(default_factory=list)
     speaker_map: dict[str, str] = Field(default_factory=dict)
@@ -85,4 +87,8 @@ class WSEvent(BaseModel):
     step: Optional[str] = None
     progress: Optional[float] = None
     message: Optional[str] = None
+    # For smooth progress interpolation:
+    target_progress: Optional[float] = None  # progress at end of current step
+    step_eta: Optional[float] = None  # estimated seconds for current step
+    eta: Optional[float] = None  # estimated seconds remaining for whole pipeline
     data: Optional[dict] = None

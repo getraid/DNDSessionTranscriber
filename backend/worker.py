@@ -181,6 +181,21 @@ async def step_demucs(
             break
     if vocals.exists():
         log_cb(f"Using vocals from: {vocals}")
+        # Resample back to 16kHz mono to match pipeline expectations
+        resampled = job_dir / "session_vocals.wav"
+        rc2, _ = await run_command(
+            [
+                "ffmpeg", "-y", "-i", str(vocals),
+                "-ar", "16000", "-ac", "1",
+                str(resampled),
+            ],
+            cwd=job_dir,
+            on_output=log_cb,
+        )
+        if rc2 == 0 and resampled.exists():
+            log_cb("Resampled vocals to 16kHz mono")
+            return resampled
+        log_cb("WARNING: resample failed, using demucs output as-is")
         return vocals
     else:
         log_cb("WARNING: vocals.wav not found after demucs, using original")
@@ -244,7 +259,7 @@ async def step_transcribe_and_align(
 
         log_cb("Transcribing...")
         audio = whisperx.load_audio(str(input_wav))
-        result = model.transcribe(audio, batch_size=16, language=job.language)
+        result = model.transcribe(audio, batch_size=4, language=job.language)
 
         log_cb(f"Transcription done: {len(result.get('segments', []))} segments")
 
@@ -279,6 +294,19 @@ async def step_transcribe_and_align(
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _do_transcribe)
+
+
+def _diarize_speaker_args(job: JobState) -> dict:
+    """Build speaker count kwargs for pyannote DiarizationPipeline."""
+    if getattr(job, 'dynamic_speakers', False):
+        # Let pyannote auto-detect within a range
+        return {
+            "min_speakers": max(1, job.expected_speakers - 2),
+            "max_speakers": job.expected_speakers + 2,
+        }
+    else:
+        # Exact speaker count
+        return {"num_speakers": job.expected_speakers}
 
 
 async def step_diarize(
@@ -320,8 +348,7 @@ async def step_diarize(
 
         diarize_segments = diarize_model(
             audio,
-            min_speakers=max(1, job.expected_speakers - 2),
-            max_speakers=job.expected_speakers + 2,
+            **(_diarize_speaker_args(job)),
         )
 
         diarized_result = assign_word_speakers(diarize_segments, result)
@@ -432,17 +459,23 @@ async def step_export(
 # Main pipeline orchestrator
 # ──────────────────────────────────────────────────────────────
 
+# Weights proportional to actual benchmark times (1h45m file on RTX 5080):
+# extract=3s, normalize=82s, compress=4s, demucs=85s, filter=1s,
+# transcribe+align=155s, diarize=72s, export=<1s  → total ~402s
 STEP_WEIGHTS = {
-    PipelineStep.EXTRACT_AUDIO: 5,
-    PipelineStep.NORMALIZE: 5,
-    PipelineStep.COMPRESS: 5,
-    PipelineStep.DEMUCS: 15,
-    PipelineStep.FILTER: 3,
-    PipelineStep.TRANSCRIBE: 40,
-    PipelineStep.ALIGN: 10,
-    PipelineStep.DIARIZE: 12,
-    PipelineStep.EXPORT: 5,
+    PipelineStep.EXTRACT_AUDIO: 1,
+    PipelineStep.NORMALIZE: 20,
+    PipelineStep.COMPRESS: 1,
+    PipelineStep.DEMUCS: 21,
+    PipelineStep.FILTER: 1,
+    PipelineStep.TRANSCRIBE: 38,
+    PipelineStep.ALIGN: 0,
+    PipelineStep.DIARIZE: 18,
+    PipelineStep.EXPORT: 0,
 }
+
+# Processing rate: seconds of processing per second of audio (benchmark)
+_BENCHMARK_RATE = 0.064  # 402s processing for 6301s audio
 
 
 async def run_pipeline(
@@ -457,6 +490,11 @@ async def run_pipeline(
     job_dir = get_job_dir(job.job_id)
     jlog = _setup_job_logger(job.job_id, job_dir)
 
+    import time as _time
+    pipeline_start = _time.monotonic()
+    audio_duration_s: float = 0.0  # filled after extract step
+    estimated_total_s: float = 0.0
+
     def send_event(evt: WSEvent):
         if event_callback:
             event_callback(evt)
@@ -466,11 +504,32 @@ async def run_pipeline(
         jlog.info(msg)
         send_event(WSEvent(event="log", message=msg))
 
-    def set_step(step: PipelineStep, progress: float):
+    def _calc_eta() -> Optional[float]:
+        """Estimate seconds remaining based on elapsed time and progress."""
+        if job.progress <= 0:
+            return estimated_total_s if estimated_total_s > 0 else None
+        elapsed = _time.monotonic() - pipeline_start
+        frac = job.progress / 100.0
+        if frac >= 1.0:
+            return 0
+        total_est = elapsed / frac
+        return max(0, total_est - elapsed)
+
+    def set_step(step: PipelineStep, progress: float,
+                 target_progress: Optional[float] = None,
+                 step_eta: Optional[float] = None):
         job.current_step = step
         job.progress = round(progress, 1)
-        jlog.info("Step: %s  |  Progress: %.1f%%", step.value, job.progress)
-        send_event(WSEvent(event="step", step=step.value, progress=job.progress))
+        eta = _calc_eta()
+        jlog.info("Step: %s  |  Progress: %.1f%%  |  ETA: %s",
+                  step.value, job.progress,
+                  f"{eta:.0f}s" if eta is not None else "?")
+        send_event(WSEvent(
+            event="step", step=step.value, progress=job.progress,
+            target_progress=round(target_progress, 1) if target_progress else None,
+            step_eta=round(step_eta, 1) if step_eta else None,
+            eta=round(eta, 1) if eta is not None else None,
+        ))
 
     def check_cancel():
         """Check if cancellation was requested and raise if so."""
@@ -497,12 +556,29 @@ async def run_pipeline(
         log_cb("Extracting audio from video...")
         current_wav = await step_extract_audio(job, input_path, job_dir, log_cb)
         progress_acc += STEP_WEIGHTS[PipelineStep.EXTRACT_AUDIO]
+
+        # Get audio duration for time estimation
+        try:
+            import subprocess
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(current_wav)],
+                capture_output=True, text=True, timeout=10,
+            )
+            audio_duration_s = float(probe.stdout.strip())
+            estimated_total_s = audio_duration_s * _BENCHMARK_RATE
+            log_cb(f"Audio duration: {audio_duration_s:.0f}s — estimated processing: {estimated_total_s:.0f}s")
+        except Exception:
+            pass
+
         set_step(PipelineStep.EXTRACT_AUDIO, progress_acc)
 
         # ── Step 2: Normalize ──
         check_cancel()
         if job.preprocessing.normalize:
-            set_step(PipelineStep.NORMALIZE, progress_acc)
+            target = progress_acc + STEP_WEIGHTS[PipelineStep.NORMALIZE]
+            eta_s = audio_duration_s * 0.013 if audio_duration_s else None  # ~13ms per sec audio
+            set_step(PipelineStep.NORMALIZE, progress_acc, target, eta_s)
             log_cb("Normalizing audio (loudnorm)...")
             current_wav = await step_normalize(job, current_wav, job_dir, log_cb)
             progress_acc += STEP_WEIGHTS[PipelineStep.NORMALIZE]
@@ -513,7 +589,8 @@ async def run_pipeline(
         # ── Step 3: Compress ──
         check_cancel()
         if job.preprocessing.compressor:
-            set_step(PipelineStep.COMPRESS, progress_acc)
+            target = progress_acc + STEP_WEIGHTS[PipelineStep.COMPRESS]
+            set_step(PipelineStep.COMPRESS, progress_acc, target, 5.0)
             log_cb("Applying dynamic range compression...")
             current_wav = await step_compress(job, current_wav, job_dir, log_cb)
             progress_acc += STEP_WEIGHTS[PipelineStep.COMPRESS]
@@ -524,7 +601,9 @@ async def run_pipeline(
         # ── Step 4: Demucs ──
         check_cancel()
         if job.preprocessing.demucs:
-            set_step(PipelineStep.DEMUCS, progress_acc)
+            target = progress_acc + STEP_WEIGHTS[PipelineStep.DEMUCS]
+            eta_s = audio_duration_s * 0.0135 if audio_duration_s else None
+            set_step(PipelineStep.DEMUCS, progress_acc, target, eta_s)
             log_cb("Running Demucs vocal separation...")
             current_wav = await step_demucs(job, current_wav, job_dir, log_cb)
             progress_acc += STEP_WEIGHTS[PipelineStep.DEMUCS]
@@ -532,17 +611,22 @@ async def run_pipeline(
             log_cb("Skipping Demucs.")
             progress_acc += STEP_WEIGHTS[PipelineStep.DEMUCS]
 
+        # Save pre-filter audio for diarization (demucs vocals without highpass/lowpass)
+        diarize_wav = current_wav
+
         # ── Step 5: Filter ──
         check_cancel()
         if job.preprocessing.highpass or job.preprocessing.lowpass:
-            set_step(PipelineStep.FILTER, progress_acc)
+            set_step(PipelineStep.FILTER, progress_acc, progress_acc + 1, 2.0)
             log_cb("Applying audio filters...")
             current_wav = await step_filter(job, current_wav, job_dir, log_cb)
         progress_acc += STEP_WEIGHTS[PipelineStep.FILTER]
 
         # ── Step 6+7: Transcribe + Align ──
         check_cancel()
-        set_step(PipelineStep.TRANSCRIBE, progress_acc)
+        target = progress_acc + STEP_WEIGHTS[PipelineStep.TRANSCRIBE] + STEP_WEIGHTS[PipelineStep.ALIGN]
+        eta_s = audio_duration_s * 0.025 if audio_duration_s else None  # ~25ms per sec audio
+        set_step(PipelineStep.TRANSCRIBE, progress_acc, target, eta_s)
         log_cb("Starting WhisperX transcription + alignment...")
         result = await step_transcribe_and_align(job, current_wav, job_dir, log_cb)
         progress_acc += STEP_WEIGHTS[PipelineStep.TRANSCRIBE] + STEP_WEIGHTS[PipelineStep.ALIGN]
@@ -550,9 +634,14 @@ async def run_pipeline(
         # ── Step 8: Diarize ──
         check_cancel()
         if job.diarization:
-            set_step(PipelineStep.DIARIZE, progress_acc)
+            target = progress_acc + STEP_WEIGHTS[PipelineStep.DIARIZE]
+            eta_s = audio_duration_s * 0.0114 if audio_duration_s else None
+            set_step(PipelineStep.DIARIZE, progress_acc, target, eta_s)
             log_cb("Running speaker diarization...")
-            result = await step_diarize(job, result, current_wav, job_dir, log_cb)
+            # Use pre-filter audio: demucs vocals (music removed) but before highpass/lowpass
+            # which would strip frequencies pyannote needs for speaker embeddings
+            log_cb(f"Diarization audio: {diarize_wav.name}")
+            result = await step_diarize(job, result, diarize_wav, job_dir, log_cb)
             progress_acc += STEP_WEIGHTS[PipelineStep.DIARIZE]
         else:
             log_cb("Skipping diarization.")

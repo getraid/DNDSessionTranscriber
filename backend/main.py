@@ -161,6 +161,7 @@ class _JobStartRequest(_BaseModel):
     language: str = "de"
     diarization: bool = True
     expected_speakers: int = 6
+    dynamic_speakers: bool = False
     normalize: bool = True
     compressor: bool = True
     demucs: bool = True
@@ -186,6 +187,7 @@ async def create_job(req: _JobStartRequest):
         language=req.language,
         diarization=req.diarization,
         expected_speakers=req.expected_speakers,
+        dynamic_speakers=req.dynamic_speakers,
         preprocessing=PreprocessingOptions(
             normalize=req.normalize,
             compressor=req.compressor,

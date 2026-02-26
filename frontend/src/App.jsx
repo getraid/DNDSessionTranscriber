@@ -41,6 +41,7 @@ export default function App() {
   const [language, setLanguage] = useState('de');
   const [diarization, setDiarization] = useState(true);
   const [expectedSpeakers, setExpectedSpeakers] = useState(6);
+  const [dynamicSpeakers, setDynamicSpeakers] = useState(false);
   const [normalize, setNormalize] = useState(true);
   const [compressor, setCompressor] = useState(true);
   const [demucs, setDemucs] = useState(true);
@@ -52,6 +53,16 @@ export default function App() {
   const [logs, setLogs] = useState([]);
   const [progress, setProgress] = useState(0);
   const [currentStep, setCurrentStep] = useState('queued');
+  const [eta, setEta] = useState(null); // seconds remaining
+  const [pipelineStartTime, setPipelineStartTime] = useState(null);
+
+  // Smooth progress interpolation refs
+  const progressRef = useRef(0);
+  const targetProgressRef = useRef(0);
+  const stepEtaRef = useRef(0);
+  const stepStartTimeRef = useRef(null);
+  const stepStartPctRef = useRef(0);
+  const animFrameRef = useRef(null);
 
   // Result state
   const [search, setSearch] = useState('');
@@ -60,6 +71,54 @@ export default function App() {
 
   const logRef = useRef(null);
   const wsRef = useRef(null);
+
+  // ─── Smooth progress animation ─────────────────────────────
+  useEffect(() => {
+    let lastTime = performance.now();
+    const tick = (now) => {
+      const dt = (now - lastTime) / 1000; // seconds
+      lastTime = now;
+      const target = targetProgressRef.current;
+      const stepEta = stepEtaRef.current;
+      const current = progressRef.current;
+
+      if (target > current && stepEta > 0) {
+        // Interpolate: creep toward target based on eta
+        const range = target - stepStartPctRef.current;
+        const elapsed = (now - (stepStartTimeRef.current || now)) / 1000;
+        const frac = Math.min(elapsed / stepEta, 0.95); // cap at 95% of step to avoid overshoot
+        const newPct = stepStartPctRef.current + range * frac;
+        if (newPct > current) {
+          progressRef.current = newPct;
+          setProgress(Math.round(newPct * 10) / 10);
+        }
+      }
+      animFrameRef.current = requestAnimationFrame(tick);
+    };
+    animFrameRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
+    };
+  }, []);
+
+  // Tick ETA and elapsed every second to keep display live
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setEta((prev) => (prev != null && prev > 0 ? prev - 1 : prev));
+      // Force re-render for elapsed time display
+      if (pipelineStartTime) setPipelineStartTime((t) => t);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [pipelineStartTime]);
+
+  // Format ETA for display
+  const formatEta = (seconds) => {
+    if (seconds == null || seconds <= 0) return null;
+    const m = Math.floor(seconds / 60);
+    const s = Math.floor(seconds % 60);
+    if (m > 0) return `~${m}m ${s}s remaining`;
+    return `~${s}s remaining`;
+  };
 
   // ─── WebSocket ──────────────────────────────────────────────
   const connectWS = useCallback((jid) => {
@@ -80,25 +139,47 @@ export default function App() {
       }
       if (data.event === 'step') {
         setCurrentStep(data.step);
-        if (data.progress != null) setProgress(data.progress);
+        if (data.progress != null) {
+          // Snap progress to server value
+          progressRef.current = data.progress;
+          setProgress(data.progress);
+        }
+        // Setup smooth interpolation for this step
+        if (data.target_progress != null && data.step_eta != null) {
+          stepStartPctRef.current = data.progress || 0;
+          targetProgressRef.current = data.target_progress;
+          stepEtaRef.current = data.step_eta;
+          stepStartTimeRef.current = performance.now();
+        }
+        if (data.eta != null) setEta(data.eta);
+        if (!pipelineStartTime && data.step === 'running') {
+          setPipelineStartTime(Date.now());
+        }
       }
       if (data.event === 'state') {
         setCurrentStep(data.step);
-        if (data.progress != null) setProgress(data.progress);
+        if (data.progress != null) {
+          progressRef.current = data.progress;
+          setProgress(data.progress);
+        }
       }
       if (data.event === 'done') {
+        progressRef.current = 100;
+        targetProgressRef.current = 100;
         setProgress(100);
         setCurrentStep('done');
-        // Fetch final job data
+        setEta(0);
         fetchJob(jid);
       }
       if (data.event === 'error') {
         setCurrentStep('error');
+        setEta(null);
         setLogs((prev) => [...prev, `ERROR: ${data.message}`]);
         fetchJob(jid);
       }
       if (data.event === 'cancelled') {
         setCurrentStep('cancelled');
+        setEta(null);
         setLogs((prev) => [...prev, data.message || 'Job cancelled by user.']);
       }
     };
@@ -150,6 +231,13 @@ export default function App() {
     setLogs([]);
     setProgress(0);
     setCurrentStep('queued');
+    setEta(null);
+    setPipelineStartTime(null);
+    progressRef.current = 0;
+    targetProgressRef.current = 0;
+    stepEtaRef.current = 0;
+    stepStartTimeRef.current = null;
+    stepStartPctRef.current = 0;
 
     try {
       const res = await fetch(`${API_BASE}/jobs`, {
@@ -160,6 +248,7 @@ export default function App() {
           language,
           diarization,
           expected_speakers: expectedSpeakers,
+          dynamic_speakers: dynamicSpeakers,
           normalize,
           compressor,
           demucs,
@@ -412,6 +501,20 @@ export default function App() {
                   className="bg-gray-800 border border-gray-700 rounded px-2 py-1 text-sm w-20"
                 />
               </label>
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={dynamicSpeakers}
+                  onChange={(e) => setDynamicSpeakers(e.target.checked)}
+                  className="accent-purple-500"
+                />
+                <span className="text-gray-400">Dynamic speaker count</span>
+                <span className="text-gray-600 text-xs">
+                  {dynamicSpeakers
+                    ? `(will search ${Math.max(1, expectedSpeakers - 2)}–${expectedSpeakers + 2} speakers)`
+                    : `(exactly ${expectedSpeakers} speakers)`}
+                </span>
+              </label>
             </div>
 
             <div className="bg-gray-900 rounded-lg p-4 space-y-3">
@@ -461,14 +564,19 @@ export default function App() {
               <span className="text-sm font-medium text-gray-300">
                 {STEP_LABELS[currentStep] || currentStep}
               </span>
-              <span className="text-sm text-purple-400 font-mono">
-                {Math.round(progress)}%
-              </span>
+              <div className="flex items-center gap-3">
+                {formatEta(eta) && currentStep !== 'done' && currentStep !== 'error' && (
+                  <span className="text-xs text-gray-500">{formatEta(eta)}</span>
+                )}
+                <span className="text-sm text-purple-400 font-mono">
+                  {Math.round(progress)}%
+                </span>
+              </div>
             </div>
             {/* Progress bar */}
             <div className="w-full bg-gray-800 rounded-full h-3 overflow-hidden">
               <div
-                className={`h-full rounded-full transition-all duration-500 ${
+                className={`h-full rounded-full transition-all duration-1000 ease-linear ${
                   currentStep === 'error'
                     ? 'bg-red-500'
                     : currentStep === 'cancelled'
@@ -480,6 +588,12 @@ export default function App() {
                 style={{ width: `${Math.min(progress, 100)}%` }}
               />
             </div>
+            {/* Elapsed time */}
+            {pipelineStartTime && currentStep !== 'done' && currentStep !== 'error' && (
+              <div className="text-xs text-gray-600 mt-1">
+                Elapsed: {formatTime(Math.floor((Date.now() - pipelineStartTime) / 1000))}
+              </div>
+            )}
             {/* Step indicators */}
             <div className="flex gap-1 mt-3 flex-wrap">
               {Object.entries(STEP_LABELS)
