@@ -27,7 +27,15 @@ if not exist "backend\venv" (
     cd backend
     python -m venv venv
     call venv\Scripts\activate.bat
+
+    echo Installing PyTorch with CUDA 12.8...
+    pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+    echo Installing remaining dependencies...
     pip install -r requirements.txt
+
+    echo Installing audio backend...
+    pip install soundfile
     cd ..
 ) else (
     call backend\venv\Scripts\activate.bat

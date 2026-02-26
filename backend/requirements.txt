@@ -6,13 +6,16 @@ pydantic>=2.5.0
 websockets>=12.0
 
 # ML / Transcription
-# NOTE: Install PyTorch FIRST with CUDA 12.8 for RTX 5080 (Blackwell):
-#   pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
-# Then install the rest of this file.
+# NOTE: PyTorch + torchaudio must be installed BEFORE this file.
+# The start.bat / start.sh scripts handle this automatically.
+# Manual install: pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
 whisperx @ git+https://github.com/m-bain/whisperX.git
 
 # Audio separation (optional)
 demucs>=4.0.0
+
+# Audio I/O backend for torchaudio / demucs
+soundfile>=0.12.0
 
 # Utilities
 aiofiles>=23.0

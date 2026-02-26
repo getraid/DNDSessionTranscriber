@@ -15,6 +15,10 @@ Uses **WhisperX** on NVIDIA GPU for fast, accurate German transcription with spe
 
 ### 1. Backend Setup
 
+The easiest way is to use the start script (`start.bat` / `start.sh`) which handles everything automatically.
+
+For manual setup:
+
 ```bash
 cd backend
 python -m venv venv
@@ -24,8 +28,16 @@ venv\Scripts\activate
 # Linux/Mac
 source venv/bin/activate
 
+# Install PyTorch with CUDA FIRST (adjust cu128 to match your GPU/CUDA version)
+pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu128
+
+# Then install the rest
 pip install -r requirements.txt
 ```
+
+> **Note:** PyTorch must be installed separately before `requirements.txt` because it needs
+> the `--index-url` flag to pull the CUDA-enabled build. The default PyPI version is CPU-only.
+> If you have a non-Blackwell GPU, change `cu128` to match your CUDA version (e.g. `cu121`, `cu124`).
 
 ### 2. HuggingFace Token (required for speaker diarization)
 
