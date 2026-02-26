@@ -12,6 +12,8 @@ frontend/dist/
 
 # Runtime
 jobs/
+input/*
+!input/.gitkeep
 
 # IDE
 .vscode/
