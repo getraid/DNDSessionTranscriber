@@ -248,10 +248,17 @@ async def step_transcribe_and_align(
     def _do_transcribe():
         device = "cuda" if torch.cuda.is_available() else "cpu"
         compute_type = "float16" if device == "cuda" else "int8"
-        log_cb(f"Loading WhisperX model on {device} ({compute_type})...")
+
+        # Use German fine-tuned model when language is German for better accuracy
+        whisper_model_id = (
+            "jimmymeister/whisper-large-v3-turbo-german-ct2"
+            if job.language == "de"
+            else "large-v3"
+        )
+        log_cb(f"Loading WhisperX model '{whisper_model_id}' on {device} ({compute_type})...")
 
         model = whisperx.load_model(
-            "large-v3",
+            whisper_model_id,
             device=device,
             compute_type=compute_type,
             language=job.language,
