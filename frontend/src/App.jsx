@@ -49,6 +49,12 @@ export default function App() {
   const [lowpass, setLowpass] = useState(false);
   const [starting, setStarting] = useState(false);
 
+  // Speaker profiles state
+  const [speakers, setSpeakers] = useState([]);
+  const [newSpeakerName, setNewSpeakerName] = useState('');
+  const [generatingEmbedding, setGeneratingEmbedding] = useState({});
+  const [useSpeakerProfiles, setUseSpeakerProfiles] = useState(false);
+
   // Progress state
   const [logs, setLogs] = useState([]);
   const [progress, setProgress] = useState(0);
@@ -254,6 +260,7 @@ export default function App() {
           demucs,
           highpass,
           lowpass,
+          use_speaker_profiles: useSpeakerProfiles,
         }),
       });
       if (res.ok) {
@@ -321,10 +328,67 @@ export default function App() {
     }
   }, [logs]);
 
+  // Speaker API calls
+  const fetchSpeakers = async () => {
+    const res = await fetch(`${API_BASE}/speakers`);
+    if (res.ok) setSpeakers(await res.json());
+  };
+
+  // Mirror backend _safe_name: replace anything that's not word chars, dash, underscore, dot, or space with _
+  const safeSpeakerName = (name) => name.replace(/[^\w\-_. ]/g, '_').trim();
+
+  const createSpeaker = async () => {
+    const name = safeSpeakerName(newSpeakerName.trim());
+    if (!name) return;
+    const res = await fetch(`${API_BASE}/speakers/${encodeURIComponent(name)}`, { method: 'POST' });
+    if (res.ok) { setNewSpeakerName(''); fetchSpeakers(); }
+    else alert(`Failed: ${await res.text()}`);
+  };
+
+  const deleteSpeaker = async (name) => {
+    if (!confirm(`Delete speaker "${name}" and all their clips/embeddings?`)) return;
+    await fetch(`${API_BASE}/speakers/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    fetchSpeakers();
+  };
+
+  const uploadClip = async (name, file) => {
+    const formData = new FormData();
+    formData.append('file', file);
+    const res = await fetch(`${API_BASE}/speakers/${encodeURIComponent(name)}/clips`, {
+      method: 'POST',
+      body: formData,
+    });
+    if (res.ok) fetchSpeakers();
+    else alert(`Upload failed: ${await res.text()}`);
+  };
+
+  const deleteClip = async (name, clipName) => {
+    await fetch(
+      `${API_BASE}/speakers/${encodeURIComponent(name)}/clips/${encodeURIComponent(clipName)}`,
+      { method: 'DELETE' }
+    );
+    fetchSpeakers();
+  };
+
+  const generateEmbedding = async (name) => {
+    setGeneratingEmbedding((prev) => ({ ...prev, [name]: true }));
+    try {
+      const res = await fetch(
+        `${API_BASE}/speakers/${encodeURIComponent(name)}/generate`,
+        { method: 'POST' }
+      );
+      if (res.ok) fetchSpeakers();
+      else alert(`Embedding generation failed: ${await res.text()}`);
+    } finally {
+      setGeneratingEmbedding((prev) => ({ ...prev, [name]: false }));
+    }
+  };
+
   // Load jobs and files on mount
   useEffect(() => {
     fetchJobs();
     fetchFiles();
+    fetchSpeakers();
   }, []);
 
   // ─── Helper: unique speakers ───────────────────────────────
@@ -402,6 +466,16 @@ export default function App() {
             }`}
           >
             All Jobs
+          </button>
+          <button
+            onClick={() => { fetchSpeakers(); setView('speakers'); }}
+            className={`px-3 py-1.5 rounded text-sm font-medium transition ${
+              view === 'speakers'
+                ? 'bg-purple-600 text-white'
+                : 'bg-gray-800 text-gray-400 hover:bg-gray-700'
+            }`}
+          >
+            Speakers
           </button>
         </nav>
       </header>
@@ -514,8 +588,20 @@ export default function App() {
                     ? `(will search ${Math.max(1, expectedSpeakers - 2)}–${expectedSpeakers + 2} speakers)`
                     : `(exactly ${expectedSpeakers} speakers)`}
                 </span>
-              </label>
-            </div>
+              </label>              {diarization && (
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={useSpeakerProfiles}
+                    onChange={(e) => setUseSpeakerProfiles(e.target.checked)}
+                    className="accent-purple-500"
+                  />
+                  <span className="text-gray-400">Use Speaker Profiles</span>
+                  <span className="text-gray-600 text-xs">
+                    ({speakers.filter((s) => s.has_embedding).length} ready)
+                  </span>
+                </label>
+              )}            </div>
 
             <div className="bg-gray-900 rounded-lg p-4 space-y-3">
               <h3 className="font-semibold text-gray-300 text-sm uppercase tracking-wide">
@@ -837,6 +923,125 @@ export default function App() {
           >
             ← New Transcription
           </button>
+        </div>
+      )}
+
+      {/* ═══ SPEAKERS VIEW ═══ */}
+      {view === 'speakers' && (
+        <div className="space-y-6">
+          <div className="flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-gray-300">Speaker Profiles</h2>
+            <button
+              onClick={fetchSpeakers}
+              className="text-xs px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-gray-400 transition"
+            >
+              ↻ Refresh
+            </button>
+          </div>
+
+          {/* Add new speaker */}
+          <div className="bg-gray-900 rounded-lg p-4">
+            <h3 className="text-sm font-semibold text-gray-400 mb-3 uppercase tracking-wide">
+              Add Speaker
+            </h3>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newSpeakerName}
+                onChange={(e) => setNewSpeakerName(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && createSpeaker()}
+                placeholder="Player name (e.g. Thorin)"
+                className="flex-1 bg-gray-800 border border-gray-700 rounded px-3 py-2 text-sm focus:border-purple-500 focus:outline-none"
+              />
+              <button
+                onClick={createSpeaker}
+                disabled={!newSpeakerName.trim()}
+                className="px-4 py-2 bg-purple-600 hover:bg-purple-500 disabled:bg-gray-700 disabled:text-gray-500 rounded text-sm font-medium transition"
+              >
+                + Add
+              </button>
+            </div>
+          </div>
+
+          {/* Speaker list */}
+          {speakers.length === 0 ? (
+            <p className="text-gray-500 text-sm text-center py-8">
+              No speaker profiles yet. Add one above.
+            </p>
+          ) : (
+            speakers.map((speaker) => (
+              <div key={speaker.name} className="bg-gray-900 rounded-lg p-4 space-y-3">
+                {/* Speaker header */}
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <span className="font-semibold text-gray-200">{speaker.name}</span>
+                    {speaker.has_embedding ? (
+                      <span className="text-xs px-2 py-0.5 rounded bg-green-900/50 text-green-400">
+                        ● Ready
+                      </span>
+                    ) : (
+                      <span className="text-xs px-2 py-0.5 rounded bg-gray-800 text-gray-500">
+                        No embedding
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    onClick={() => deleteSpeaker(speaker.name)}
+                    className="text-gray-600 hover:text-red-400 transition text-sm px-2"
+                    title="Delete speaker"
+                  >
+                    🗑
+                  </button>
+                </div>
+
+                {/* Clip list */}
+                {speaker.clips.length > 0 && (
+                  <div className="space-y-1">
+                    {speaker.clips.map((clip) => (
+                      <div
+                        key={clip}
+                        className="flex items-center justify-between bg-gray-800/60 rounded px-3 py-1.5"
+                      >
+                        <span className="text-xs font-mono text-gray-400">🎵 {clip}</span>
+                        <button
+                          onClick={() => deleteClip(speaker.name, clip)}
+                          className="text-gray-600 hover:text-red-400 transition text-xs ml-3"
+                          title="Remove clip"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Actions */}
+                <div className="flex gap-2 flex-wrap">
+                  <label className="cursor-pointer">
+                    <span className="px-3 py-1.5 bg-gray-800 hover:bg-gray-700 rounded text-xs font-medium text-gray-300 transition inline-block">
+                      + Upload Clip
+                    </span>
+                    <input
+                      type="file"
+                      accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aac"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) { uploadClip(speaker.name, file); e.target.value = ''; }
+                      }}
+                    />
+                  </label>
+                  <button
+                    onClick={() => generateEmbedding(speaker.name)}
+                    disabled={speaker.clips.length === 0 || !!generatingEmbedding[speaker.name]}
+                    className="px-3 py-1.5 bg-purple-700 hover:bg-purple-600 disabled:bg-gray-700 disabled:text-gray-500 rounded text-xs font-medium transition"
+                  >
+                    {generatingEmbedding[speaker.name] ? '⏳ Generating…' : '⚡ Generate Embeddings'}
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
         </div>
       )}
 

@@ -372,6 +372,87 @@ async def step_diarize(
     return await loop.run_in_executor(None, _do_diarize)
 
 
+async def step_relabel_speakers(
+    job: JobState,
+    result: dict,
+    audio_path: Path,
+    log_cb: Callable[[str], None],
+) -> dict:
+    """
+    Re-label SPEAKER_XX clusters using stored speaker profile embeddings.
+    Updates job.speaker_map in-place; result dict is returned unchanged.
+    """
+    import speaker_profiles as sp
+
+    profiles = sp.load_all_profiles()
+    if not profiles:
+        log_cb("Speaker profiles: none found, skipping re-labeling.")
+        return result
+
+    log_cb(f"Speaker profiles loaded: {list(profiles.keys())}")
+
+    # Collect intervals per speaker label from whisperx segments
+    speaker_intervals: dict[str, list[tuple[float, float]]] = {}
+    for seg in result.get("segments", []):
+        spk = seg.get("speaker")
+        if not spk:
+            continue
+        if spk not in speaker_intervals:
+            speaker_intervals[spk] = []
+        speaker_intervals[spk].append((float(seg["start"]), float(seg["end"])))
+
+    if not speaker_intervals:
+        log_cb("No speaker-labelled segments found.")
+        return result
+
+    def _extract_and_match(spk_label: str, intervals: list[tuple[float, float]]) -> tuple[str, str | None, float]:
+        """Run in thread: extract mean embedding for a speaker cluster and match."""
+        inference = sp._get_inference()
+
+        # Use the longest segments first; cap at 20 to avoid over-processing
+        sorted_intervals = sorted(intervals, key=lambda x: x[1] - x[0], reverse=True)
+        top_intervals = [iv for iv in sorted_intervals if iv[1] - iv[0] >= 1.0][:20]
+        if not top_intervals:
+            top_intervals = sorted_intervals[:20]
+
+        embeddings = []
+        for start, end in top_intervals:
+            try:
+                audio = sp._load_waveform_segment(audio_path, start, end)
+                emb = inference(audio)
+                arr = __import__("numpy").array(emb).flatten()
+                if arr.size > 0:
+                    embeddings.append(arr)
+            except Exception:
+                pass
+
+        if not embeddings:
+            return spk_label, None, 0.0
+
+        import numpy as np
+        mean_emb = np.mean(embeddings, axis=0)
+        matched_name, sim = sp.best_match(mean_emb, profiles)
+        return spk_label, matched_name, sim
+
+    loop = asyncio.get_running_loop()
+    tasks = [
+        loop.run_in_executor(None, _extract_and_match, spk_label, intervals)
+        for spk_label, intervals in speaker_intervals.items()
+    ]
+    match_results = await asyncio.gather(*tasks)
+
+    new_map: dict[str, str] = {}
+    for spk_label, matched_name, sim in match_results:
+        if matched_name:
+            new_map[spk_label] = matched_name
+            log_cb(f"  {spk_label} → {matched_name}  (similarity {sim:.3f})")
+        else:
+            log_cb(f"  {spk_label} → no match  (best similarity {sim:.3f})")
+
+    job.speaker_map.update(new_map)
+    return result
+
+
 def _format_timestamp(seconds: float) -> str:
     """Format seconds to HH:MM:SS."""
     h = int(seconds // 3600)
@@ -478,6 +559,7 @@ STEP_WEIGHTS = {
     PipelineStep.TRANSCRIBE: 38,
     PipelineStep.ALIGN: 0,
     PipelineStep.DIARIZE: 18,
+    PipelineStep.RELABEL_SPEAKERS: 5,
     PipelineStep.EXPORT: 0,
 }
 
@@ -654,7 +736,18 @@ async def run_pipeline(
             log_cb("Skipping diarization.")
             progress_acc += STEP_WEIGHTS[PipelineStep.DIARIZE]
 
-        # ── Step 9: Export ──
+        # ── Step 9: Speaker re-labeling (optional) ──
+        check_cancel()
+        if job.diarization and job.use_speaker_profiles:
+            target = progress_acc + STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
+            set_step(PipelineStep.RELABEL_SPEAKERS, progress_acc, target, 30.0)
+            log_cb("Re-labeling speakers using stored profiles...")
+            result = await step_relabel_speakers(job, result, diarize_wav, log_cb)
+            progress_acc += STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
+        else:
+            progress_acc += STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
+
+        # ── Step 10: Export ──
         check_cancel()
         set_step(PipelineStep.EXPORT, progress_acc)
         log_cb("Exporting results...")

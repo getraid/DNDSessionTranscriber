@@ -15,6 +15,10 @@ jobs/
 input/*
 !input/.gitkeep
 
+# Speaker profiles: keep the folder structure but ignore audio clips and embeddings
+speakers/*/*
+!speakers/**/.gitkeep
+
 # IDE
 .vscode/
 .idea/

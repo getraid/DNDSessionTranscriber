@@ -28,6 +28,7 @@ from models import (
 )
 from utils_subprocess import check_ffmpeg
 from worker import JOBS_DIR, get_job_dir, run_pipeline, request_cancel
+import speaker_profiles as sp
 
 
 def _get_hf_token() -> str | None:
@@ -47,6 +48,7 @@ def _get_hf_token() -> str | None:
 HOST = os.environ.get("HOST", "0.0.0.0")
 PORT = int(os.environ.get("PORT", "8000"))
 INPUT_DIR = Path(os.environ.get("INPUT_DIR", str(Path(__file__).parent.parent / "input")))
+SPEAKERS_DIR = sp.SPEAKERS_DIR
 MEDIA_EXTENSIONS = {".mp4", ".mkv", ".avi", ".webm", ".mov", ".flv", ".wav", ".mp3", ".flac", ".ogg", ".m4a"}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
@@ -67,6 +69,7 @@ async def lifespan(app: FastAPI):
     # ── Startup ──
     JOBS_DIR.mkdir(parents=True, exist_ok=True)
     INPUT_DIR.mkdir(parents=True, exist_ok=True)
+    SPEAKERS_DIR.mkdir(parents=True, exist_ok=True)
     logger.info("Input folder: %s", INPUT_DIR.resolve())
     if not check_ffmpeg():
         logger.error("ffmpeg not found on PATH! Audio extraction will fail.")
@@ -167,6 +170,7 @@ class _JobStartRequest(_BaseModel):
     demucs: bool = True
     highpass: bool = False
     lowpass: bool = False
+    use_speaker_profiles: bool = False
 
 
 @app.post("/api/jobs")
@@ -195,6 +199,7 @@ async def create_job(req: _JobStartRequest):
             highpass=req.highpass,
             lowpass=req.lowpass,
         ),
+        use_speaker_profiles=req.use_speaker_profiles,
     )
     jobs[job_id] = job
 
@@ -300,6 +305,71 @@ async def rename_speakers(job_id: str, req: SpeakerRenameRequest):
         await step_export(job, result, job_dir, log_cb)
 
     return {"status": "ok", "speaker_map": job.speaker_map}
+
+
+# ──────────────────────────────────────────────────────────────
+# Speaker profile API
+# ──────────────────────────────────────────────────────────────
+
+@app.get("/api/speakers")
+async def list_speakers_endpoint():
+    """List all speaker profiles."""
+    return sp.list_speakers()
+
+
+@app.post("/api/speakers/{name}")
+async def create_speaker_endpoint(name: str):
+    """Create an empty speaker profile directory."""
+    try:
+        speaker = sp.create_speaker(name)
+        return speaker
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/speakers/{name}")
+async def delete_speaker_endpoint(name: str):
+    """Remove a speaker profile and all its clips/embeddings."""
+    sp.delete_speaker(name)
+    return {"deleted": True}
+
+
+@app.post("/api/speakers/{name}/clips")
+async def upload_clip_endpoint(name: str, file: UploadFile = File(...)):
+    """Upload an audio clip for a speaker."""
+    data = await file.read()
+    if len(data) == 0:
+        raise HTTPException(400, "Empty file")
+    try:
+        clip_path = sp.save_clip(name, file.filename or "clip.wav", data)
+        return {"name": clip_path.name}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete("/api/speakers/{name}/clips/{clip_name}")
+async def delete_clip_endpoint(name: str, clip_name: str):
+    """Delete a specific audio clip."""
+    try:
+        sp.delete_clip(name, clip_name)
+        return {"deleted": True}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/speakers/{name}/generate")
+async def generate_embedding_endpoint(name: str):
+    """Extract and save speaker embedding from uploaded clips (runs in thread)."""
+    loop = asyncio.get_running_loop()
+    hf_token = _get_hf_token()
+    try:
+        _, info = await loop.run_in_executor(None, lambda: sp.generate_embedding(name, hf_token))
+        return {"status": "ok", "speaker": name, **info}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.exception("Embedding generation failed for speaker %s", name)
+        raise HTTPException(500, f"Embedding generation failed: {e}")
 
 
 # ──────────────────────────────────────────────────────────────

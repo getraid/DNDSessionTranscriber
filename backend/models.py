@@ -19,6 +19,7 @@ class PipelineStep(str, enum.Enum):
     TRANSCRIBE = "transcribe"
     ALIGN = "align"
     DIARIZE = "diarize"
+    RELABEL_SPEAKERS = "relabel_speakers"
     EXPORT = "export"
     DONE = "done"
     ERROR = "error"
@@ -47,6 +48,7 @@ class JobCreateRequest(BaseModel):
     expected_speakers: int = 6
     dynamic_speakers: bool = False
     preprocessing: PreprocessingOptions = Field(default_factory=PreprocessingOptions)
+    use_speaker_profiles: bool = False
 
 
 class Segment(BaseModel):
@@ -69,6 +71,7 @@ class JobState(BaseModel):
     preprocessing: PreprocessingOptions = Field(default_factory=PreprocessingOptions)
     segments: list[Segment] = Field(default_factory=list)
     speaker_map: dict[str, str] = Field(default_factory=dict)
+    use_speaker_profiles: bool = False
     error: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
     log: list[str] = Field(default_factory=list)
