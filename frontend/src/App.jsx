@@ -54,6 +54,9 @@ export default function App() {
   const [newSpeakerName, setNewSpeakerName] = useState('');
   const [generatingEmbedding, setGeneratingEmbedding] = useState({});
   const [useSpeakerProfiles, setUseSpeakerProfiles] = useState(false);
+  const [speakerThreshold, setSpeakerThreshold] = useState(0.75);
+  const [speakerMargin, setSpeakerMargin] = useState(0.10);
+  const [speakerGreedy, setSpeakerGreedy] = useState(true);
 
   // Progress state
   const [logs, setLogs] = useState([]);
@@ -261,6 +264,9 @@ export default function App() {
           highpass,
           lowpass,
           use_speaker_profiles: useSpeakerProfiles,
+          speaker_similarity_threshold: speakerThreshold,
+          speaker_match_margin: speakerMargin,
+          speaker_greedy_match: speakerGreedy,
         }),
       });
       if (res.ok) {
@@ -589,18 +595,64 @@ export default function App() {
                     : `(exactly ${expectedSpeakers} speakers)`}
                 </span>
               </label>              {diarization && (
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={useSpeakerProfiles}
-                    onChange={(e) => setUseSpeakerProfiles(e.target.checked)}
-                    className="accent-purple-500"
-                  />
-                  <span className="text-gray-400">Use Speaker Profiles</span>
-                  <span className="text-gray-600 text-xs">
-                    ({speakers.filter((s) => s.has_embedding).length} ready)
-                  </span>
-                </label>
+                <>
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={useSpeakerProfiles}
+                      onChange={(e) => setUseSpeakerProfiles(e.target.checked)}
+                      className="accent-purple-500"
+                    />
+                    <span className="text-gray-400">Use Speaker Profiles</span>
+                    <span className="text-gray-600 text-xs">
+                      ({speakers.filter((s) => s.has_embedding).length} ready)
+                    </span>
+                  </label>
+                  {useSpeakerProfiles && (
+                    <>
+                      <label className="flex items-center gap-2 text-sm pl-5">
+                        <input
+                          type="checkbox"
+                          checked={speakerGreedy}
+                          onChange={(e) => setSpeakerGreedy(e.target.checked)}
+                          className="accent-purple-500"
+                        />
+                        <span className="text-gray-400">Always pick highest score</span>
+                        <span className="text-gray-600 text-xs">(direct per-segment mapping, no clustering)</span>
+                      </label>
+                      {!speakerGreedy && (
+                        <>
+                          <label className="flex items-center gap-2 text-sm pl-5">
+                            <span className="w-28 text-gray-500 text-xs">Match threshold</span>
+                            <input
+                              type="range"
+                              min="0.2"
+                              max="0.9"
+                              step="0.05"
+                              value={speakerThreshold}
+                              onChange={(e) => setSpeakerThreshold(parseFloat(e.target.value))}
+                              className="flex-1 accent-purple-500"
+                            />
+                            <span className="text-purple-400 font-mono text-xs w-8 text-right">{speakerThreshold.toFixed(2)}</span>
+                          </label>
+                          <label className="flex items-center gap-2 text-sm pl-5">
+                            <span className="w-28 text-gray-500 text-xs">Min margin</span>
+                            <input
+                              type="range"
+                              min="0.0"
+                              max="0.4"
+                              step="0.05"
+                              value={speakerMargin}
+                              onChange={(e) => setSpeakerMargin(parseFloat(e.target.value))}
+                              className="flex-1 accent-purple-500"
+                            />
+                            <span className="text-purple-400 font-mono text-xs w-8 text-right">{speakerMargin.toFixed(2)}</span>
+                          </label>
+                        </>
+                      )}
+                    </>
+                  )}
+                </>
               )}            </div>
 
             <div className="bg-gray-900 rounded-lg p-4 space-y-3">

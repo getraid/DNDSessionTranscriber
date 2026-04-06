@@ -72,6 +72,9 @@ class JobState(BaseModel):
     segments: list[Segment] = Field(default_factory=list)
     speaker_map: dict[str, str] = Field(default_factory=dict)
     use_speaker_profiles: bool = False
+    speaker_similarity_threshold: float = 0.75
+    speaker_match_margin: float = 0.05
+    speaker_greedy_match: bool = False
     error: Optional[str] = None
     created_at: str = Field(default_factory=lambda: datetime.now().isoformat())
     log: list[str] = Field(default_factory=list)

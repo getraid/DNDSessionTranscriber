@@ -58,9 +58,9 @@ def _setup_job_logger(job_id: str, job_dir: Path) -> logging.Logger:
     return job_logger
 
 
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Pipeline steps
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async def step_extract_audio(
     job: JobState,
@@ -369,12 +369,24 @@ async def step_relabel_speakers(
     job: JobState,
     result: dict,
     audio_path: Path,
+    job_dir: Path,
     log_cb: Callable[[str], None],
 ) -> dict:
     """
-    Re-label SPEAKER_XX clusters using stored speaker profile embeddings.
-    Updates job.speaker_map in-place; result dict is returned unchanged.
+    Re-label speakers using stored speaker profile embeddings.
+
+    Default mode:
+      Match each transcript chunk independently and keep only confident
+      profile matches. Unclear chunks become UNKNOWN.
+
+    Greedy mode:
+      Match each transcript chunk independently and always pick the highest
+      scoring profile.
+
+    Raw diarizer labels are only kept in the debug CSV for inspection and
+    never leak back into the final transcript when speaker profiles are on.
     """
+    import numpy as np
     import speaker_profiles as sp
 
     profiles = sp.load_all_profiles()
@@ -384,67 +396,129 @@ async def step_relabel_speakers(
 
     log_cb(f"Speaker profiles loaded: {list(profiles.keys())}")
 
-    # Collect intervals per speaker label from whisperx segments
-    speaker_intervals: dict[str, list[tuple[float, float]]] = {}
-    for seg in result.get("segments", []):
-        spk = seg.get("speaker")
-        if not spk:
-            continue
-        if spk not in speaker_intervals:
-            speaker_intervals[spk] = []
-        speaker_intervals[spk].append((float(seg["start"]), float(seg["end"])))
-
-    if not speaker_intervals:
-        log_cb("No speaker-labelled segments found.")
+    segments = result.get("segments", [])
+    if not segments:
+        log_cb("No segments found, skipping re-labeling.")
         return result
 
-    def _extract_and_match(spk_label: str, intervals: list[tuple[float, float]]) -> tuple[str, str | None, float]:
-        """Run in thread: extract mean embedding for a speaker cluster and match."""
-        inference = sp._get_inference()
+    min_score_window = 0.50
+    original_labels = {id(seg): seg.get("speaker", "") for seg in segments}
 
-        # Use the longest segments first; cap at 20 to avoid over-processing
-        sorted_intervals = sorted(intervals, key=lambda x: x[1] - x[0], reverse=True)
-        top_intervals = [iv for iv in sorted_intervals if iv[1] - iv[0] >= 1.0][:20]
-        if not top_intervals:
-            top_intervals = sorted_intervals[:20]
+    def seg_duration(seg: dict) -> float:
+        return max(0.0, float(seg.get("end", 0)) - float(seg.get("start", 0)))
 
-        embeddings = []
-        for start, end in top_intervals:
-            try:
-                audio = sp._load_waveform_segment(audio_path, start, end)
-                emb = inference(audio)
-                arr = __import__("numpy").array(emb).flatten()
-                if arr.size > 0:
-                    embeddings.append(arr)
-            except Exception:
-                pass
+    def score_window(seg: dict) -> tuple[float, float]:
+        start = float(seg.get("start", 0))
+        end = float(seg.get("end", 0))
+        duration = seg_duration(seg)
+        target = max(duration, min_score_window)
+        mid = (start + end) / 2.0
+        score_start = max(0.0, mid - (target / 2.0))
+        score_end = score_start + target
+        return score_start, score_end
 
-        if not embeddings:
-            return spk_label, None, 0.0
+    def choose_winner(all_scores: dict[str, float]) -> Optional[str]:
+        if not all_scores:
+            return None
+        ranked = sorted(all_scores.items(), key=lambda item: item[1], reverse=True)
+        best_name, best_score = ranked[0]
+        second_score = ranked[1][1] if len(ranked) > 1 else 0.0
+        if job.speaker_greedy_match:
+            return best_name
+        if best_score < job.speaker_similarity_threshold:
+            return None
+        if (best_score - second_score) < job.speaker_match_margin:
+            return None
+        return best_name
 
-        import numpy as np
-        mean_emb = np.mean(embeddings, axis=0)
-        matched_name, sim = sp.best_match(mean_emb, profiles)
-        return spk_label, matched_name, sim
+    def unknown_label(seg: dict) -> str:
+        diarizer_label = original_labels.get(id(seg), "")
+        if diarizer_label:
+            return f"UNKNOWN_{diarizer_label}"
+        return "UNKNOWN"
 
-    loop = asyncio.get_running_loop()
-    tasks = [
-        loop.run_in_executor(None, _extract_and_match, spk_label, intervals)
-        for spk_label, intervals in speaker_intervals.items()
+    eligible = [
+        seg for seg in segments
+        if seg_duration(seg) > 0.0
     ]
-    match_results = await asyncio.gather(*tasks)
 
-    new_map: dict[str, str] = {}
-    for spk_label, matched_name, sim in match_results:
-        if matched_name:
-            new_map[spk_label] = matched_name
-            log_cb(f"  {spk_label} → {matched_name}  (similarity {sim:.3f})")
+    if not eligible:
+        log_cb("No timed segments found to match.")
+        return result
+
+    log_cb(f"Scoring {len(eligible)}/{len(segments)} segments using >= {min_score_window:.2f}s windows...")
+
+    inference = sp._get_inference()
+    segment_scores: dict[int, dict[str, float]] = {}
+
+    for seg in eligible:
+        raw_start, raw_end = float(seg["start"]), float(seg["end"])
+        score_start, score_end = score_window(seg)
+        try:
+            audio = sp._load_waveform_segment(audio_path, score_start, score_end)
+            emb = np.array(inference(audio)).flatten()
+        except Exception as exc:
+            log_cb(f"  WARNING: failed segment [{raw_start:.1f}-{raw_end:.1f}s]: {exc}")
+            segment_scores[id(seg)] = {}
+            continue
+        segment_scores[id(seg)] = {
+            name: sp.cosine_similarity(emb, profile_emb)
+            for name, profile_emb in profiles.items()
+        }
+
+    debug_rows: list[dict] = []
+    mode = "greedy per-segment match" if job.speaker_greedy_match else "thresholded per-segment match"
+    log_cb(f"Mode: {mode}")
+
+    assigned_count = 0
+    unknown_count = 0
+    for seg in segments:
+        all_scores = segment_scores.get(id(seg), {})
+        winner = choose_winner(all_scores)
+        final_label = winner or unknown_label(seg)
+        seg["speaker"] = final_label
+        if winner:
+            assigned_count += 1
         else:
-            log_cb(f"  {spk_label} → no match  (best similarity {sim:.3f})")
+            unknown_count += 1
 
-    job.speaker_map.update(new_map)
+        debug_rows.append({
+            "start": seg.get("start", 0),
+            "end": seg.get("end", 0),
+            "text": seg.get("text", ""),
+            "diarizer_label": original_labels[id(seg)],
+            "assigned": final_label,
+            **{f"score_{n}": round(all_scores.get(n, 0), 4) if all_scores else "" for n in profiles},
+        })
+
+    log_cb(
+        f"Per-segment match: assigned {assigned_count}/{len(segments)} segments "
+        f"to named profiles, {unknown_count} segments left as UNKNOWN_* labels."
+    )
+
+    if debug_rows:
+        csv_path = job_dir / "speaker_debug.csv"
+        profile_names_sorted = sorted(profiles.keys())
+        header = ["start", "end", "diarizer_label", "assigned"] + [f"score_{n}" for n in profile_names_sorted] + ["text"]
+        with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+            import csv as _csv
+            writer = _csv.writer(f)
+            writer.writerow(header)
+            for row in sorted(debug_rows, key=lambda r: r["start"]):
+                writer.writerow([
+                    f"{row['start']:.2f}",
+                    f"{row['end']:.2f}",
+                    row["diarizer_label"],
+                    row["assigned"],
+                ] + [str(row.get(f"score_{n}", "")) for n in profile_names_sorted] + [row["text"]])
+        log_cb(f"Speaker debug file written: {csv_path.name}")
+
+    final_speakers: set[str] = set(seg.get("speaker") for seg in segments if seg.get("speaker"))
+    for spk in final_speakers:
+        if spk not in job.speaker_map:
+            job.speaker_map[spk] = spk
+
     return result
-
 
 def _format_timestamp(seconds: float) -> str:
     """Format seconds to HH:MM:SS."""
@@ -492,14 +566,14 @@ async def step_export(
             return "UNKNOWN"
         return speaker_map.get(s, s)
 
-    # ── JSON export ──
+    # â”€â”€ JSON export â”€â”€
     json_path = job_dir / "transcript_raw.json"
     json_data = [seg.model_dump() for seg in segments]
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump({"segments": json_data, "speaker_map": speaker_map}, f, ensure_ascii=False, indent=2)
     log_cb(f"Exported: {json_path.name}")
 
-    # ── TXT export ──
+    # â”€â”€ TXT export â”€â”€
     txt_path = job_dir / "transcript.txt"
     with open(txt_path, "w", encoding="utf-8") as f:
         for seg in segments:
@@ -508,7 +582,7 @@ async def step_export(
             f.write(f"[{ts}] {spk}: {seg.text}\n")
     log_cb(f"Exported: {txt_path.name}")
 
-    # ── SRT export ──
+    # â”€â”€ SRT export â”€â”€
     srt_path = job_dir / "transcript.srt"
     with open(srt_path, "w", encoding="utf-8") as f:
         for i, seg in enumerate(segments, 1):
@@ -520,7 +594,7 @@ async def step_export(
             f.write(f"{spk}: {seg.text}\n\n")
     log_cb(f"Exported: {srt_path.name}")
 
-    # ── VTT export ──
+    # â”€â”€ VTT export â”€â”€
     vtt_path = job_dir / "transcript.vtt"
     with open(vtt_path, "w", encoding="utf-8") as f:
         f.write("WEBVTT\n\n")
@@ -536,13 +610,13 @@ async def step_export(
     return segments
 
 
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 # Main pipeline orchestrator
-# ──────────────────────────────────────────────────────────────
+# â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 # Weights proportional to actual benchmark times (1h45m file on RTX 5080):
 # extract=3s, normalize=82s, compress=4s, demucs=85s, filter=1s,
-# transcribe+align=155s, diarize=72s, export=<1s  → total ~402s
+# transcribe+align=155s, diarize=72s, export=<1s  â†’ total ~402s
 STEP_WEIGHTS = {
     PipelineStep.EXTRACT_AUDIO: 1,
     PipelineStep.NORMALIZE: 20,
@@ -632,7 +706,7 @@ async def run_pipeline(
         job.status = JobStatus.RUNNING
         send_event(WSEvent(event="step", step="running", progress=0))
 
-        # ── Step 1: Extract Audio ──
+        # â”€â”€ Step 1: Extract Audio â”€â”€
         check_cancel()
         set_step(PipelineStep.EXTRACT_AUDIO, progress_acc)
         log_cb("Extracting audio from video...")
@@ -649,13 +723,13 @@ async def run_pipeline(
             )
             audio_duration_s = float(probe.stdout.strip())
             estimated_total_s = audio_duration_s * _BENCHMARK_RATE
-            log_cb(f"Audio duration: {audio_duration_s:.0f}s — estimated processing: {estimated_total_s:.0f}s")
+            log_cb(f"Audio duration: {audio_duration_s:.0f}s - estimated processing: {estimated_total_s:.0f}s")
         except Exception:
             pass
 
         set_step(PipelineStep.EXTRACT_AUDIO, progress_acc)
 
-        # ── Step 2: Normalize ──
+        # â”€â”€ Step 2: Normalize â”€â”€
         check_cancel()
         if job.preprocessing.normalize:
             target = progress_acc + STEP_WEIGHTS[PipelineStep.NORMALIZE]
@@ -668,7 +742,7 @@ async def run_pipeline(
             log_cb("Skipping normalization.")
             progress_acc += STEP_WEIGHTS[PipelineStep.NORMALIZE]
 
-        # ── Step 3: Compress ──
+        # â”€â”€ Step 3: Compress â”€â”€
         check_cancel()
         if job.preprocessing.compressor:
             target = progress_acc + STEP_WEIGHTS[PipelineStep.COMPRESS]
@@ -680,7 +754,7 @@ async def run_pipeline(
             log_cb("Skipping compression.")
             progress_acc += STEP_WEIGHTS[PipelineStep.COMPRESS]
 
-        # ── Step 4: Demucs ──
+        # â”€â”€ Step 4: Demucs â”€â”€
         check_cancel()
         if job.preprocessing.demucs:
             target = progress_acc + STEP_WEIGHTS[PipelineStep.DEMUCS]
@@ -696,7 +770,7 @@ async def run_pipeline(
         # Save pre-filter audio for diarization (demucs vocals without highpass/lowpass)
         diarize_wav = current_wav
 
-        # ── Step 5: Filter ──
+        # â”€â”€ Step 5: Filter â”€â”€
         check_cancel()
         if job.preprocessing.highpass or job.preprocessing.lowpass:
             set_step(PipelineStep.FILTER, progress_acc, progress_acc + 1, 2.0)
@@ -704,7 +778,7 @@ async def run_pipeline(
             current_wav = await step_filter(job, current_wav, job_dir, log_cb)
         progress_acc += STEP_WEIGHTS[PipelineStep.FILTER]
 
-        # ── Step 6+7: Transcribe + Align ──
+        # â”€â”€ Step 6+7: Transcribe + Align â”€â”€
         check_cancel()
         target = progress_acc + STEP_WEIGHTS[PipelineStep.TRANSCRIBE] + STEP_WEIGHTS[PipelineStep.ALIGN]
         eta_s = audio_duration_s * 0.025 if audio_duration_s else None  # ~25ms per sec audio
@@ -713,7 +787,7 @@ async def run_pipeline(
         result = await step_transcribe_and_align(job, current_wav, job_dir, log_cb)
         progress_acc += STEP_WEIGHTS[PipelineStep.TRANSCRIBE] + STEP_WEIGHTS[PipelineStep.ALIGN]
 
-        # ── Step 8: Diarize ──
+        # â”€â”€ Step 8: Diarize â”€â”€
         check_cancel()
         if job.diarization:
             target = progress_acc + STEP_WEIGHTS[PipelineStep.DIARIZE]
@@ -729,18 +803,18 @@ async def run_pipeline(
             log_cb("Skipping diarization.")
             progress_acc += STEP_WEIGHTS[PipelineStep.DIARIZE]
 
-        # ── Step 9: Speaker re-labeling (optional) ──
+        # â”€â”€ Step 9: Speaker re-labeling (optional) â”€â”€
         check_cancel()
         if job.diarization and job.use_speaker_profiles:
             target = progress_acc + STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
             set_step(PipelineStep.RELABEL_SPEAKERS, progress_acc, target, 30.0)
             log_cb("Re-labeling speakers using stored profiles...")
-            result = await step_relabel_speakers(job, result, diarize_wav, log_cb)
+            result = await step_relabel_speakers(job, result, diarize_wav, job_dir, log_cb)
             progress_acc += STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
         else:
             progress_acc += STEP_WEIGHTS[PipelineStep.RELABEL_SPEAKERS]
 
-        # ── Step 10: Export ──
+        # â”€â”€ Step 10: Export â”€â”€
         check_cancel()
         set_step(PipelineStep.EXPORT, progress_acc)
         log_cb("Exporting results...")
@@ -755,6 +829,8 @@ async def run_pipeline(
             "srt": "transcript.srt",
             "vtt": "transcript.vtt",
         }
+        if job.use_speaker_profiles and (job_dir / "speaker_debug.csv").exists():
+            job.output_files["speaker_debug"] = "speaker_debug.csv"
         job.status = JobStatus.DONE
         job.current_step = PipelineStep.DONE
         job.progress = 100.0

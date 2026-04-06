@@ -171,6 +171,9 @@ class _JobStartRequest(_BaseModel):
     highpass: bool = False
     lowpass: bool = False
     use_speaker_profiles: bool = False
+    speaker_similarity_threshold: float = 0.75
+    speaker_match_margin: float = 0.10
+    speaker_greedy_match: bool = False
 
 
 @app.post("/api/jobs")
@@ -200,6 +203,9 @@ async def create_job(req: _JobStartRequest):
             lowpass=req.lowpass,
         ),
         use_speaker_profiles=req.use_speaker_profiles,
+        speaker_similarity_threshold=req.speaker_similarity_threshold,
+        speaker_match_margin=req.speaker_match_margin,
+        speaker_greedy_match=req.speaker_greedy_match,
     )
     jobs[job_id] = job
 

@@ -99,11 +99,44 @@ npm run dev
 - **Drag & Drop** video/audio files (mp4, mkv, wav, mp3, etc.)
 - **Audio Preprocessing**: loudnorm, compression, Demucs vocal separation, highpass/lowpass filters
 - **WhisperX** transcription with CUDA acceleration (float16)
+- **Anti-repetition**: `repetition_penalty` tuned to prevent Whisper looping on silence without discarding real segments
 - **Speaker Diarization** via pyannote (requires HF_TOKEN)
+- **Speaker Profiles**: enroll real voices, auto-label speakers by name using voice embeddings
 - **Live Progress** via WebSocket (step, percent, log streaming)
 - **Export**: TXT (speaker blocks), JSON (raw segments), SRT subtitles
 - **Speaker Rename**: Map SPEAKER_00 → "Thomas/DM" etc.
 - **Search** through transcript segments
+
+## Speaker Profiles
+
+The **Speakers** tab lets you enroll real voices so the transcriber can replace generic `SPEAKER_00` labels with actual names.
+
+### How it works
+
+1. Add a speaker (e.g. "Thomas_DM") in the Speakers tab
+2. Upload 1–5 clean audio clips of that person speaking alone (WAV/MP3, 5–10s each)
+3. Click **Generate Embeddings** — this runs the `pyannote/wespeaker-voxceleb-resnet34-LM` model to produce a 256-dim voice fingerprint
+4. Enable **Use Speaker Profiles** when starting a transcription job
+
+After diarization, the pipeline groups all segments per diarizer cluster (SPEAKER_00, SPEAKER_01…), scores every segment's embedding against all enrolled profiles, and assigns the name with the highest averaged cosine similarity to the whole cluster (**weighted cluster vote**). This means one noisy short segment can't override the consensus of a 20-segment cluster.
+
+### Matching modes
+
+| Mode | Behaviour |
+|---|---|
+| **Threshold + margin** (default) | Cluster must exceed similarity threshold AND beat second place by the margin gap, otherwise stays as SPEAKER_XX |
+| **Always pick highest score** (greedy) | Same cluster vote, but always assigns the winner — no threshold/margin rejection. Every cluster gets a name. Useful when you want no SPEAKER_XX left over. |
+
+### Tuning tips
+
+- **Threshold** (default 0.75): raise if wrong speakers are being matched, lower if correct speakers keep getting rejected
+- **Min margin** (default 0.05): raise if two similar voices are being confused with each other
+- Enroll clips taken from the **same recording setup** as the session — mic distance and room acoustics affect the embedding significantly
+- More clips = more robust average; 3–5 diverse clips (different energy levels, sentence types) is better than one long one
+
+### Debug CSV
+
+When speaker profiles are used, a `speaker_debug.csv` is available for download in the results view. Columns: `start`, `end`, `diarizer_label`, `assigned`, one score column per enrolled speaker, `text`. Use this to diagnose why a cluster was or wasn't matched.
 
 ## Architecture
 
@@ -112,6 +145,7 @@ backend/
   main.py              # FastAPI app, routes, WebSocket
   worker.py            # Processing pipeline (async)
   models.py            # Pydantic models
+  speaker_profiles.py  # Speaker enrollment, embedding generation, cosine matching
   utils_subprocess.py  # Subprocess runner with streaming
   requirements.txt
 frontend/
@@ -121,6 +155,7 @@ frontend/
   package.json
   vite.config.js
 jobs/                  # Created at runtime, one folder per job
+speakers/              # Speaker profile folders (clips + embedding.npy per speaker)
 ```
 
 ## Notes
@@ -129,3 +164,4 @@ jobs/                  # Created at runtime, one folder per job
 - Demucs is optional; if not installed, it will be skipped with a warning.
 - ffmpeg is required; the app checks on startup and shows a clear error if missing.
 - Max upload size is configurable via `MAX_UPLOAD_MB` env var (default: 10000 MB).
+- Speaker embedding model (`wespeaker-voxceleb-resnet34-LM`) requires accepting the model license on HuggingFace and having `HF_TOKEN` set.

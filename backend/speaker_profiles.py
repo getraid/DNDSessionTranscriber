@@ -251,18 +251,25 @@ def best_match(
     embedding: np.ndarray,
     profiles: dict[str, np.ndarray],
     threshold: float = SIMILARITY_THRESHOLD,
-) -> tuple[Optional[str], float]:
+    margin: float = 0.10,
+) -> tuple[Optional[str], float, float]:
     """
-    Return (speaker_name, similarity) for the best matching profile,
-    or (None, best_sim) if no profile exceeds the threshold.
+    Return (speaker_name, best_sim, second_sim) for the best matching profile.
+    Returns (None, best_sim, second_sim) if:
+      - best score is below threshold, OR
+      - gap between best and second-best is below margin (too ambiguous).
     """
-    best_name: Optional[str] = None
-    best_sim: float = 0.0
-    for name, profile_emb in profiles.items():
-        sim = cosine_similarity(embedding, profile_emb)
-        if sim > best_sim:
-            best_sim = sim
-            best_name = name
+    scores = sorted(
+        [(name, cosine_similarity(embedding, emb)) for name, emb in profiles.items()],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    if not scores:
+        return None, 0.0, 0.0
+    best_name, best_sim = scores[0]
+    second_sim = scores[1][1] if len(scores) > 1 else 0.0
     if best_sim < threshold:
-        return None, best_sim
-    return best_name, best_sim
+        return None, best_sim, second_sim
+    if len(scores) > 1 and (best_sim - second_sim) < margin:
+        return None, best_sim, second_sim  # too ambiguous
+    return best_name, best_sim, second_sim
